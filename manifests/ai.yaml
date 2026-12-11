@@ -1,0 +1,154 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-stack
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ollama-model-config
+  namespace: ai-stack
+data:
+  MODEL_NAME: "qwen2.5:1.5b"
+  OLLAMA_KEEP_ALIVE: "10m"
+  OLLAMA_HOST: "http://ollama.ai-stack.svc.cluster.local:11434"
+---
+# --- MÁQUINA 1: SERVIDOR DE IA ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama-server
+  namespace: ai-stack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ollama-server
+  template:
+    metadata:
+      labels:
+        app: ollama-server
+    spec:
+      # Opcional: descomenta si quieres fijarlo a un nodo concreto etiquetado previamente
+      # nodeSelector:
+      #   ai-role: server
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          ports:
+            - containerPort: 11434
+          envFrom:
+            - configMapRef:
+                name: ollama-model-config
+          volumeMounts:
+            - name: ollama-data
+              mountPath: /root/.ollama
+          resources:
+            requests:
+              memory: "2Gi"
+              cpu: "500m"
+            limits:
+              memory: "4Gi"
+              cpu: "2000m"
+      volumes:
+        - name: ollama-data
+          persistentVolumeClaim:
+            claimName: ollama-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+  namespace: ai-stack
+spec:
+  selector:
+    app: ollama-server
+  ports:
+    - port: 11434
+      targetPort: 11434
+---
+# Descarga declarativa del modelo configurado en el ConfigMap
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pull-ollama-model
+  namespace: ai-stack
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: model-puller
+          image: ollama/ollama:latest
+          envFrom:
+            - configMapRef:
+                name: ollama-model-config
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              until ollama list >/dev/null 2>&1; do
+                sleep 2
+              done
+              ollama pull "$MODEL_NAME"
+---
+# --- MÁQUINA 2: CLIENTE DE IA ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-client
+  namespace: ai-stack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-client
+  template:
+    metadata:
+      labels:
+        app: ai-client
+    spec:
+      # Opcional: descomenta si quieres correr el cliente en otro nodo etiquetado
+      # nodeSelector:
+      #   ai-role: client
+      initContainers:
+        - name: wait-for-ollama
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until nc -z ollama.ai-stack.svc.cluster.local 11434; do
+                echo "Esperando a ollama:11434..."
+                sleep 2
+              done
+      containers:
+        - name: client-app
+          image: curlimages/curl:8.10.1
+          envFrom:
+            - configMapRef:
+                name: ollama-model-config
+          # Cliente ligero en bucle enviando prompts periódicos al servidor IA
+          command:
+            - /bin/sh
+            - -c
+            - |
+              while true; do
+                echo "=== Consultando a $OLLAMA_HOST con modelo $MODEL_NAME ==="
+                curl -sS "$OLLAMA_HOST/api/generate" \
+                  -H "Content-Type: application/json" \
+                  -d "{\"model\":\"$MODEL_NAME\",\"prompt\":\"Responde en una frase corta: que es GitOps?\",\"stream\":false}"
+                echo ""
+                sleep 60
+              done
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "256Mi"
+              cpu: "250m"
